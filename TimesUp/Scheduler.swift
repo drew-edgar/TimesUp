@@ -50,22 +50,37 @@ struct DayScheduler {
             .filter { !$0.isCompleted }
             .sorted(by: { $0.plannedStart < $1.plannedStart })
 
-        // --- 1) Pin time-locked tasks at their planned start (if still in the window) ---
+        // --- 1) Pin time-locked tasks (whole or remaining portion) ---
         var fixedBlocks: [ScheduledBlock] = []
         var skippedTimeLockedIDs: Set<UUID> = []
 
         for t in activeTasks where t.isTimeLocked {
-            if t.plannedStart < dayStart || t.plannedStart >= dayEnd {
-                skippedTimeLockedIDs.insert(t.id)     // missed or outside day
-            } else {
-                // Duration: if duration-locked use planned; else cap at min(planned, max) (no shrinking here)
-                let dur = t.duration.isLocked
+            // Decide the intended duration for the locked task
+            let plannedEnd: Date = {
+                let dur: TimeInterval = t.duration.isLocked
                     ? t.plannedDuration
                     : min(t.duration.max ?? t.plannedDuration, t.plannedDuration)
-                let end = min(t.plannedStart.addingTimeInterval(dur), dayEnd)
-                fixedBlocks.append(.init(start: t.plannedStart, end: end, taskID: t.id))
+                return t.plannedStart.addingTimeInterval(dur)
+            }()
+
+            // If the event ends before the (late) dayStart → truly missed
+            if plannedEnd <= dayStart || t.plannedStart >= dayEnd {
+                skippedTimeLockedIDs.insert(t.id)
+                continue
+            }
+
+            // Otherwise, block whichever portion still intersects the scheduling window
+            let start = max(t.plannedStart, dayStart)
+            let end   = min(plannedEnd, dayEnd)
+
+            // Defensive guard: only add if there's positive length
+            if end > start {
+                fixedBlocks.append(.init(start: start, end: end, taskID: t.id))
+            } else {
+                skippedTimeLockedIDs.insert(t.id)
             }
         }
+
 
         fixedBlocks.sort(by: { $0.start < $1.start })
         let gaps = computeGaps(dayStart: dayStart, dayEnd: dayEnd, fixed: fixedBlocks)
@@ -192,6 +207,18 @@ struct DayScheduler {
         }
         return result
     }
+    
+    
+    private func availableGapTime(from fromTime: Date, in gaps: [ScheduledBlock]) -> TimeInterval {
+        var total: TimeInterval = 0
+        for g in gaps {
+            // no overlap if the gap ends before the window
+            if g.end <= fromTime { continue }
+            let s = max(g.start, fromTime)
+            if s < g.end { total += g.end.timeIntervalSince(s) }
+        }
+        return total
+    }
 
     /// Assign durations for the base pass:
     /// - If total time < baseSum: shrink from base toward min proportionally
@@ -234,11 +261,18 @@ struct DayScheduler {
     }
 
     /// Place base-assigned flex tasks sequentially (user order) into gaps.
-    /// Splits are allowed across gaps. Returns scheduled blocks (fixed + flex).
+    /// - Do NOT start a task earlier than its plannedStart if there is enough capacity
+    ///   after its plannedStart to place this task and all *later* tasks at their base-assigned times.
+    /// - Still split across gaps as needed (contiguous not required).
+    /// - Still respect fixed blocks (gaps already exclude them).
     /// Place base-assigned flex tasks sequentially (user order) into gaps.
-    /// NEW behavior: if a task has not started yet and the current gap is too small
-    /// and ends exactly at a fixed block boundary (i.e. a time-locked start),
-    /// we SKIP this gap so the task starts *after* the fixed block instead of splitting across it.
+    /// Rules:
+    /// - Prefer keeping each task contiguous. Do NOT start a task before a fixed boundary
+    ///   if there is enough capacity after that boundary to keep this task (and later tasks)
+    ///   at their base-assigned durations.
+    /// - Duration-locked tasks (min==base==max) must be placed as a single slice if possible.
+    ///   We search ahead for a single gap that can contain them; only if none exists do we give up.
+    /// - Flexible tasks may split, but only when necessary to make everything fit.
     private func placeFlexBase(
         plan: DayPlan,
         fixedBlocks: [ScheduledBlock],
@@ -248,70 +282,117 @@ struct DayScheduler {
     ) -> [ScheduledBlock] {
 
         var scheduled = fixedBlocks
-        var gapIdx = 0
-        var cursor = gaps.first?.start
 
-        func advanceCursor(_ to: Date) {
-            if let c = cursor { cursor = max(c, to) } else { cursor = to }
+        // Precompute: remaining base duration for each task and suffix sums (this task + all later tasks)
+        let baseByID = Dictionary(uniqueKeysWithValues: flexSubset.map { ($0.task.id, assigned[$0.task.id] ?? 0) })
+        var suffixRemaining: [Int: TimeInterval] = [:]
+        var running: TimeInterval = 0
+        for idx in flexSubset.indices.reversed() {
+            running += baseByID[flexSubset[idx].task.id] ?? 0
+            suffixRemaining[idx] = running
         }
 
+        // Cursor over gaps
+        var gapIdx = 0
+        var cursor = gaps.first?.start
+        func advanceCursor(_ to: Date) { cursor = (cursor.map { max($0, to) }) ?? to }
         if let first = gaps.first { cursor = first.start }
 
-        for fi in flexSubset {
-            guard var remaining = assigned[fi.task.id], remaining > 0 else { continue }
+        // Local helper: find the next single gap that can fit `need` contiguously,
+        // starting no earlier than `earliestStart`. Returns (gapIndex, actualStart) or nil.
+        func nextGapThatFits(from startIndex: Int, earliestStart: Date, need: TimeInterval) -> (Int, Date)? {
+            guard need > 0 else { return nil }
+            var i = max(0, startIndex)
+            while i < gaps.count {
+                let g = gaps[i]
+                let start = max(g.start, earliestStart)
+                if start < g.end {
+                    let cap = g.end.timeIntervalSince(start)
+                    if cap + 0.5 >= need { return (i, start) }
+                }
+                i += 1
+            }
+            return nil
+        }
+
+        for (i, fi) in flexSubset.enumerated() {
+            var need = baseByID[fi.task.id] ?? 0
+            if need <= 0 { continue }
+
+            let planned = fi.task.plannedStart
+            let isDurLocked = (fi.min == fi.base && fi.base == fi.max)
+
             var startedThisTask = false
 
-            while remaining > 0 {
+            while need > 0 {
                 guard gapIdx < gaps.count else { break }
                 let gap = gaps[gapIdx]
-
                 advanceCursor(gap.start)
                 guard let c = cursor else { break }
 
-                // If we've already passed this gap, move on
-                if c >= gap.end {
-                    gapIdx += 1
-                    continue
+                if c >= gap.end { gapIdx += 1; continue }
+
+                // Capacity guard: avoid starting before planned if not necessary
+                if c < planned {
+                    let needSuffix = suffixRemaining[i] ?? need
+                    let haveAfterPlanned = availableGapTime(from: planned, in: gaps)
+                    if haveAfterPlanned + 0.5 >= needSuffix {
+                        cursor = planned
+                        continue
+                    }
                 }
 
                 let usableStart = max(c, gap.start)
                 let usableEnd   = gap.end
                 let usable      = usableEnd.timeIntervalSince(usableStart)
-                if usable <= 0 {
-                    gapIdx += 1
-                    continue
-                }
+                if usable <= 0 { gapIdx += 1; continue }
 
-                // ── NEW RULE ────────────────────────────────────────────────────────────────
-                // If this task hasn't started yet and it would *spill* past this gap end,
-                // and this gap end is a fixed boundary (it always is, by construction),
-                // then SKIP this gap entirely so we don't split across the time-locked block.
-                if !startedThisTask && remaining > usable {
-                    // Defer first placement to AFTER the fixed block at gap.end
-                    cursor = gap.end
-                    gapIdx += 1
-                    continue
+                // --- Contiguity preference across fixed boundary on first placement ---
+                if !startedThisTask && need > usable {
+                    if isDurLocked {
+                        // For duration-locked, try to find a single future gap that can fit the whole task
+                        if let (fitIdx, fitStart) = nextGapThatFits(from: gapIdx + 1,
+                                                                    earliestStart: usableEnd,
+                                                                    need: need) {
+                            gapIdx = fitIdx
+                            cursor = fitStart
+                            // re-loop, don't place in this small pre-locked gap
+                            continue
+                        }
+                        // No single future gap can hold it → we will fail to place fully; fall through
+                    } else {
+                        // Flexible: if there is enough total capacity after this boundary
+                        // for this task + all later tasks at base, skip this small gap to keep contiguous
+                        let needSuffix = suffixRemaining[i] ?? need
+                        let haveAfterThisGap = availableGapTime(from: usableEnd, in: gaps)
+                        if haveAfterThisGap + 0.5 >= needSuffix {
+                            gapIdx += 1
+                            cursor = (gapIdx < gaps.count) ? gaps[gapIdx].start : usableEnd
+                            continue
+                        }
+                        // Otherwise we must use this early time to make everything fit → allow split
+                    }
                 }
-                // ──────────────────────────────────────────────────────────────────────────
+                // ---------------------------------------------------------------------
 
-                // Place as much as fits in this gap
-                let slice = min(remaining, usable)
+                // Place a slice within this gap
+                let slice = min(need, usable)
                 scheduled.append(.init(start: usableStart,
                                        end: usableStart.addingTimeInterval(slice),
                                        taskID: fi.task.id))
-                remaining -= slice
+                need -= slice
                 startedThisTask = true
                 cursor = usableStart.addingTimeInterval(slice)
 
-                if cursor! >= gap.end {
-                    gapIdx += 1
-                }
+                if cursor! >= gap.end { gapIdx += 1 }
             }
         }
 
         scheduled.sort { $0.start < $1.start }
         return scheduled
     }
+
+
 
 
     /// Grow tasks up to their max using only the slack *after* each task,

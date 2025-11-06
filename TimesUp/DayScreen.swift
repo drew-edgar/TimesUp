@@ -167,7 +167,7 @@ struct DayScreen: View {
 
 public extension Date {
     /// Returns `self` clamped inside the given date range.
-    public func clamped(to range: ClosedRange<Date>) -> Date {
+    func clamped(to range: ClosedRange<Date>) -> Date {
         min(max(self, range.lowerBound), range.upperBound)
     }
 }
